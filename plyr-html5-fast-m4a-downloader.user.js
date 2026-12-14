@@ -2,6 +2,8 @@
 // @name         Plyr & HTML5 Fast M4A Audio Downloader (All Blocks & CSP)
 // @namespace    Violentmonkey Scripts
 // @version      5.0
+// @updateURL    https://raw.githubusercontent.com/Rizkyy158/plyr-html5-fast-m4a-downloader/main/plyr-html5-fast-m4a-downloader.user.js
+// @downloadURL  https://raw.githubusercontent.com/Rizkyy158/plyr-html5-fast-m4a-downloader/main/plyr-html5-fast-m4a-downloader.user.js
 // @description  Tombol download .m4a cepat di SEMUA blok/tab video (iframe, CSP, sandbox, Trusted Types) dengan auto-hide fullscreen, progres & cancel
 // @match        *://*/*
 // @include      *
