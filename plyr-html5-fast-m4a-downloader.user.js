@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Plyr & HTML5 Fast M4A Audio Downloader (All Blocks & CSP)
 // @namespace    Violentmonkey Scripts
-// @version      5.0
+// @version      5.1
 // @updateURL    https://raw.githubusercontent.com/Rizkyy158/plyr-html5-fast-m4a-downloader/main/plyr-html5-fast-m4a-downloader.user.js
 // @downloadURL  https://raw.githubusercontent.com/Rizkyy158/plyr-html5-fast-m4a-downloader/main/plyr-html5-fast-m4a-downloader.user.js
 // @description  Tombol download .m4a cepat di SEMUA blok/tab video (iframe, CSP, sandbox, Trusted Types) dengan auto-hide fullscreen, progres & cancel
@@ -643,6 +643,22 @@
     // ------------------------------------------------------------------
     // Demuxer MPEG-TS (.ts) -> frame AAC mentah
     // ------------------------------------------------------------------
+    // Frame AAC-LC hening (mono & stereo)
+    const SILENT_AAC = {
+        1: new Uint8Array([0x00, 0xc8, 0x00, 0x80, 0x23, 0x80]),
+        2: new Uint8Array([0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80])
+    };
+
+    // Cek apakah data benar-benar MPEG-TS (bukan halaman error / potongan rusak)
+    function looksLikeTs(buf) {
+        const d = new Uint8Array(buf);
+        const limit = Math.min(d.length - 376, 65536);
+        for (let i = 0; i < limit; i++) {
+            if (d[i] === 0x47 && d[i + 188] === 0x47 && d[i + 376] === 0x47) return true;
+        }
+        return false;
+    }
+
     class TsAacExtractor {
         constructor() {
             this.pmtPid = -1;
@@ -653,6 +669,10 @@
             this.sampleRate = 44100;
             this.channelCount = 2;
             this.audioSpecificConfig = null;
+            this.expectedSec = 0;
+            this.lastCount = 0;
+            this.paddedFrames = 0;
+            this.emptySegments = 0;
         }
 
         pushSegment(arrayBuffer) {
@@ -803,6 +823,30 @@
             }
 
             this.adtsRemainder = buf.slice(pos);
+        }
+
+        // Akhiri satu segmen: proses sisa data, lalu samakan panjang audio
+        // dengan durasi di playlist (bagian yang hilang diisi hening).
+        endSegment(expectedSec) {
+            if (this.pesChunks.length > 0) this.flushPes();
+            const got = this.frames.length - this.lastCount;
+            if (got === 0) this.emptySegments++;
+            this.expectedSec += expectedSec || 0;
+            if (this.audioSpecificConfig) {
+                const target = Math.round(this.expectedSec * this.sampleRate / 1024);
+                const missing = target - this.frames.length;
+                const silent = SILENT_AAC[this.channelCount];
+                // Toleransi 0,5 detik agar selisih pembulatan tidak diisi
+                if (silent && missing > this.sampleRate / 2048) {
+                    for (let i = 0; i < missing; i++) this.frames.push(silent);
+                    this.paddedFrames += missing;
+                }
+            }
+            this.lastCount = this.frames.length;
+        }
+
+        paddedSeconds() {
+            return this.paddedFrames * 1024 / this.sampleRate;
         }
 
         finish(trim = null) {
@@ -1223,6 +1267,8 @@
                 trim = { skipSec: cut.start - firstStart, takeSec: cut.end == null ? null : cut.end - cut.start };
             }
 
+            const usedDurations = origIdx ? origIdx.map((i) => segDurations[i]) : segDurations;
+
             let cryptoKey = null;
             if (keyInfo) {
                 const keyBuf = await fetchWithRetry(keyInfo.uri, 'arraybuffer', cancelCtx);
@@ -1260,13 +1306,25 @@
             }
 
             // Probe segmen pertama dulu agar status CORS / forceGm terkunci sebelum worker paralel jalan
-            let firstBuf = await fetchWithRetry(segments[0], 'arraybuffer', cancelCtx);
-            if (cancelCtx.aborted) throw createAbortError();
-            firstBuf = await decryptIfNeeded(firstBuf, 0);
+            async function fetchSegment(idx) {
+                let out = null;
+                for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+                    const raw = await fetchWithRetry(segments[idx], 'arraybuffer', cancelCtx);
+                    if (cancelCtx.aborted) return raw;
+                    out = await decryptIfNeeded(raw, idx);
+                    if (isFmp4 || looksLikeTs(out)) break;
+                    log('segmen tidak valid, unduh ulang', idx);
+                    await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+                }
+                return out;
+            }
+
+            const firstBuf = await fetchSegment(0);
             if (cancelCtx.aborted) throw createAbortError();
             rawSegments[0] = firstBuf;
             if (!isFmp4) {
                 tsExtractor.pushSegment(rawSegments[0]);
+                tsExtractor.endSegment(usedDurations[0]);
                 rawSegments[0] = null;
                 demuxCursor = 1;
             }
@@ -1279,10 +1337,7 @@
             async function worker() {
                 while (nextIndex < segments.length && !cancelCtx.aborted) {
                     const idx = nextIndex++;
-                    let buf = await fetchWithRetry(segments[idx], 'arraybuffer', cancelCtx);
-                    if (cancelCtx.aborted) return;
-
-                    buf = await decryptIfNeeded(buf, idx);
+                    let buf = await fetchSegment(idx);
                     if (cancelCtx.aborted) return;
 
                     rawSegments[idx] = buf;
@@ -1290,6 +1345,7 @@
                     if (!isFmp4) {
                         while (rawSegments[demuxCursor]) {
                             tsExtractor.pushSegment(rawSegments[demuxCursor]);
+                            tsExtractor.endSegment(usedDurations[demuxCursor]);
                             rawSegments[demuxCursor] = null;
                             demuxCursor++;
                         }
@@ -1326,6 +1382,11 @@
             }
 
             triggerBrowserSave(m4aBlob, `${getSafeTitle(video)}${cutTag(cut)}.m4a`, ownerDoc);
+
+            // Laporan bila ada bagian yang tidak berisi audio
+            if (tsExtractor && tsExtractor.paddedSeconds() >= 1) {
+                return `Selesai, ${fmtClock(Math.round(tsExtractor.paddedSeconds()))} diisi hening (${tsExtractor.emptySegments} segmen kosong)`;
+            }
             return null;
         } catch (err) {
             if (cancelCtx.aborted || err?.name === 'AbortError') return null;
