@@ -14,8 +14,6 @@
 // @connect      *
 // @run-at       document-start
 // @inject-into  auto
-// @updateURL    https://raw.githubusercontent.com/justikky/plyr-html5-fast-m4a-downloader/main/plyr-html5-fast-m4a-downloader.user.js
-// @downloadURL  https://raw.githubusercontent.com/justikky/plyr-html5-fast-m4a-downloader/main/plyr-html5-fast-m4a-downloader.user.js
 // ==/UserScript==
 
 (function () {
